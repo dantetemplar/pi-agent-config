@@ -9,18 +9,31 @@
  *        context_window, max_tokens, input_modalities,
  *        supported_reasoning_levels, ... }] }                                 rich metadata
  *
- * The rich payload is a Codex-client catalog: it uses `slug` and namespaced
- * aliases ("oze/gpt-6.1-sol"), so entries are matched against the plain catalog
- * by a normalized key. Fields the metadata omits fall back to family defaults.
+ * The rich payload is a Codex-client catalog keyed by `slug`, which equals the
+ * plain catalog's `id`. Fields the metadata omits fall back to family defaults.
+ *
+ * Media generators (`gpt-image-*`) are registered too, as `type: "image"`
+ * models on the `router-images` API implemented below. They stay out of the
+ * `/model` picker but reach the agent through `codemode`, where scripts call
+ * `models.getAvailableOfType("image")` and `models.generateImages()`.
  *
  * Discovery is cached in <agent-dir>/router-models-cache.json so startup
  * without network still has a usable model list instead of an empty one.
  */
+import { Buffer } from "node:buffer";
 import { execSync } from "node:child_process";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AssistantImages,
+  ImageApi,
+  ImageModel,
+  ImagesContext,
+  ImagesOptions,
+  Usage,
+} from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 const PROVIDER_ID = "router";
 const API = "openai-completions";
@@ -35,7 +48,11 @@ const FETCH_TIMEOUT_MS = 15000;
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 /** Catalog entries that are media generators, not chat models. */
-const NON_CHAT_ID = /(^|[-_.])image([-_.]|$)/i;
+const IMAGE_ID = /(^|[-_.])image([-_.]|$)/i;
+/** Image API served by `/images/generations` and `/images/edits` on the proxy. */
+const IMAGE_API = "router-images";
+/** Image generation takes minutes; only a hung request reaches this deadline. */
+const IMAGE_TIMEOUT_MS = 300_000;
 
 const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type PiLevel = (typeof PI_LEVELS)[number];
@@ -63,24 +80,36 @@ interface Spec {
 }
 
 /**
- * Limits for families whose metadata the proxy leaves empty: the rich catalog
- * reports `max_tokens: null` for deepseek-* and qwen-*, and its context numbers
- * for them look like placeholders.
+ * Fallback limits for when the rich catalog is unavailable or omits a field.
+ * The catalog wins whenever it has a value.
  *
  * Sources:
- *  - deepseek: api.deepseek.com model cards, as bundled in Pi's own catalog
- *    (`@earendil-works/pi-ai` providers/data/deepseek.json: 1M context,
- *    384K output, text+image).
- *  - qwen: models.dev provider `alibaba`, qwen3.6 class (262144 context,
- *    65536 output), which covers qwen3.6-35b / qwen3.5-35b-a3b.
+ *  - deepseek: the proxy's cpa-deepseek plugin and the API itself, which
+ *    rejects `max_tokens` above 393216 ("valid range is [1, 393216]").
  */
 const FAMILIES: Array<{ match: RegExp; spec: Spec }> = [
-  { match: /^deepseek/i, spec: { reasoning: true, input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 384_000 } },
-  { match: /^(inh[-/])?qwen/i, spec: { reasoning: true, input: ["text", "image"], contextWindow: 262_144, maxTokens: 65_536 } },
+  { match: /^deepseek/i, spec: { reasoning: true, input: ["text"], contextWindow: 1_048_576, maxTokens: 393_216 } },
 ];
 
 /** Pi's own defaults for ids no family covers. */
 const DEFAULT_SPEC: Spec = { reasoning: false, input: ["text"], contextWindow: 128_000, maxTokens: 16_384 };
+
+/**
+ * Context window for the GPT family.
+ *
+ * The rich catalog carries two numbers per model: `context_window` (the
+ * conservative default the Codex client budgets) and `max_context_window`
+ * (what the backend accepts). For every GPT model the second one is 872000:
+ *
+ *   gpt-6.2-sol / gpt-6.1-sol / gpt-6.1-terra          500000 -> 872000
+ *   gpt-6.2-astra / gpt-6-astra|sol|luna / gpt-5.6-*  272000 -> 872000
+ *   gpt-6.3-astra                               272000 -> 872000 (measured: 915K accepted)
+ *
+ * Budget the full window instead of the client default so long sessions do not
+ * compact at 272K.
+ */
+const GPT_ID = /^(gpt|codex)[-.]/iu;
+const GPT_CONTEXT_WINDOW = 872_000;
 
 function familySpec(id: string): Spec | undefined {
   return FAMILIES.find((family) => family.match.test(id))?.spec;
@@ -91,8 +120,8 @@ function familySpec(id: string): Spec | undefined {
  *  - Claude serves `/v1/messages` natively, and that is the only wire format
  *    that keeps its thinking blocks (chat/completions drops them).
  *  - GPT / Codex models are Responses-native, so speak that protocol directly.
- *  - Chat-only variants (`*-chat-thinking`), deepseek, qwen and the namespaced
- *    `oze-*` / `qgm-*` aliases stay on chat/completions.
+ *  - Chat-only variants (`*-chat-thinking`), deepseek and everything else stay
+ *    on chat/completions.
  */
 function routeFor(id: string, config: RouterConfig): Route {
   const root = config.baseUrl.replace(/\/v1$/u, "");
@@ -112,7 +141,6 @@ interface RichModel {
   /** Vendor ordering inside the GPT family (1 = the client's first pick). */
   priority?: number | null;
   visibility?: string | null;
-  supported_in_api?: boolean | null;
 }
 
 /**
@@ -125,7 +153,7 @@ const GROUP_ORDER = ["claude", "deepseek", "gpt", "other"] as const;
 const GROUP_PATTERNS: Array<{ group: (typeof GROUP_ORDER)[number]; match: RegExp }> = [
   { group: "claude", match: /^claude/iu },
   { group: "deepseek", match: /^deepseek/iu },
-  { group: "gpt", match: /^(gpt|codex|oze|qgm)/iu },
+  { group: "gpt", match: /^(gpt|codex)/iu },
 ];
 
 /** Capability tiers, strongest first, for the families without a vendor order. */
@@ -142,8 +170,12 @@ function groupOf(id: string): (typeof GROUP_ORDER)[number] {
   return GROUP_PATTERNS.find((pattern) => pattern.match.test(id))?.group ?? "other";
 }
 
+/**
+ * `supported_in_api` is not a signal here: the proxy sets it to false for every
+ * non-OpenAI model, which would sink all of Claude and DeepSeek below GPT.
+ */
 function isExperimental(id: string, rich?: RichModel): boolean {
-  return EXPERIMENTAL_ID.test(id) || rich?.visibility === "hide" || rich?.supported_in_api === false;
+  return EXPERIMENTAL_ID.test(id) || rich?.visibility === "hide";
 }
 
 /** Version numbers in an id, most significant first: `gpt-6.1-sol` -> [6, 1]. */
@@ -200,19 +232,9 @@ function compareModels(a: Rank, b: Rank): number {
   );
 }
 
-/**
- * Match key shared by the plain and the namespaced ids:
- * `oze/gpt-6.1-sol`, `oze-6.1-sol`, `gpt-6.1-sol` -> `<ns>|<rest>`.
- */
+/** Rich-catalog lookup key: the plain `id` and the rich `slug` are the same name. */
 function matchKey(id: string): string {
-  let namespace = "";
-  let rest = id.toLowerCase();
-  const namespaced = /^(oze|qgm|inh)[/-](.+)$/u.exec(rest);
-  if (namespaced) {
-    namespace = namespaced[1] ?? "";
-    rest = namespaced[2] ?? "";
-  }
-  return `${namespace}|${rest.replace(/^gpt-/u, "")}`;
+  return id.toLowerCase();
 }
 
 /** Map Pi thinking levels onto the efforts the model advertises. */
@@ -232,9 +254,7 @@ function thinkingLevelMap(levels: string[]): Record<string, string | null> | und
   return map;
 }
 
-function modelFor(id: string, config: RouterConfig, rich?: RichModel) {
-  // The proxy's numbers for these families are placeholders (500K context,
-  // no output cap), so the family table wins over them for limits.
+function modelFor(id: string, config: RouterConfig, rich?: RichModel): ProviderModelConfig {
   const family = familySpec(id);
   const route = routeFor(id, config);
   const levels = (rich?.supported_reasoning_levels ?? [])
@@ -243,8 +263,10 @@ function modelFor(id: string, config: RouterConfig, rich?: RichModel) {
   const modalities = (rich?.input_modalities ?? []).filter(
     (value): value is "text" | "image" => value === "text" || value === "image",
   );
-  const contextWindow = family?.contextWindow ?? rich?.context_window ?? DEFAULT_SPEC.contextWindow;
-  const maxTokens = family?.maxTokens ?? rich?.max_tokens ?? DEFAULT_SPEC.maxTokens;
+  const contextWindow = GPT_ID.test(id)
+    ? GPT_CONTEXT_WINDOW
+    : (rich?.context_window ?? family?.contextWindow ?? DEFAULT_SPEC.contextWindow);
+  const maxTokens = rich?.max_tokens ?? family?.maxTokens ?? DEFAULT_SPEC.maxTokens;
   const levelMap = route.effortMap ? thinkingLevelMap(levels) : undefined;
   return {
     id,
@@ -258,6 +280,165 @@ function modelFor(id: string, config: RouterConfig, rich?: RichModel) {
     contextWindow,
     maxTokens,
   };
+}
+
+/**
+ * Image models share the proxy's `/images/*` endpoint, so they carry the
+ * provider's baseUrl and a dedicated image API instead of a chat protocol.
+ */
+function imageModelFor(id: string, config: RouterConfig, rich?: RichModel): ProviderModelConfig {
+  const modalities = (rich?.input_modalities ?? []).filter(
+    (value): value is "text" | "image" => value === "text" || value === "image",
+  );
+  return {
+    id,
+    name: rich?.display_name?.trim() || id,
+    type: "image",
+    api: IMAGE_API,
+    baseUrl: config.baseUrl,
+    input: modalities.includes("text") ? modalities : ["text", ...modalities],
+    output: ["image"],
+    cost: { ...ZERO_COST },
+  };
+}
+
+interface ImagePayload {
+  error?: { message?: string } | string;
+  data?: Array<{ b64_json?: string; url?: string }>;
+  output_format?: string;
+  usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+}
+
+const MIME_BY_FORMAT: Record<string, string> = {
+  png: "image/png",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+const EXTENSION_BY_MIME: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+/** Split the codemode input into the prompt and the image references edit mode needs. */
+function imageRequest(context: ImagesContext): { prompt: string; images: Array<{ data: string; mimeType: string }> } {
+  const prompt: string[] = [];
+  const images: Array<{ data: string; mimeType: string }> = [];
+  for (const item of context.input) {
+    if (item.type === "text") prompt.push(item.text);
+    else if (item.type === "image") images.push({ data: item.data, mimeType: item.mimeType });
+  }
+  return { prompt: prompt.join("\n\n").trim(), images };
+}
+
+function payloadError(payload: ImagePayload | undefined): string | undefined {
+  if (!payload?.error) return undefined;
+  return typeof payload.error === "string" ? payload.error : payload.error.message;
+}
+
+/** Some proxies answer with a URL instead of inline data; codemode needs the bytes. */
+async function inlineImage(url: string): Promise<{ type: "image"; data: string; mimeType: string } | undefined> {
+  const response = await fetch(url);
+  if (!response.ok) return undefined;
+  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
+  return { type: "image", data: Buffer.from(await response.arrayBuffer()).toString("base64"), mimeType };
+}
+
+function imageUsage(raw: ImagePayload["usage"], model: ImageModel<ImageApi>): Usage | undefined {
+  if (!raw) return undefined;
+  const input = raw.input_tokens ?? 0;
+  const output = raw.output_tokens ?? 0;
+  const cost = {
+    input: (model.cost.input / 1_000_000) * input,
+    output: (model.cost.output / 1_000_000) * output,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    totalFromProvider: false,
+  };
+  cost.total = cost.input + cost.output;
+  return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: raw.total_tokens ?? input + output, cost };
+}
+
+/**
+ * `openai-completions` has no image endpoint, so the provider registers this
+ * handler under its own API id. Text-only prompts use `/images/generations`;
+ * prompts that carry input images use the multipart `/images/edits` endpoint.
+ */
+async function generateImages(
+  model: ImageModel<ImageApi>,
+  context: ImagesContext,
+  options?: ImagesOptions,
+): Promise<AssistantImages> {
+  const result: AssistantImages = {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    output: [],
+    stopReason: "stop",
+    timestamp: Date.now(),
+  };
+  try {
+    const { prompt, images } = imageRequest(context);
+    if (!prompt) throw new Error("an image prompt is required");
+    const root = model.baseUrl.replace(/\/+$/u, "");
+    const url = `${root}/images/${images.length > 0 ? "edits" : "generations"}`;
+    const headers: Record<string, string> = { "User-Agent": `pi/${CLIENT_VERSION}` };
+    if (options?.apiKey) headers.Authorization = `Bearer ${options.apiKey}`;
+    Object.assign(headers, options?.headers);
+    const fields: Record<string, string> = { model: model.id, prompt, n: "1", response_format: "b64_json" };
+    let body: BodyInit;
+    if (images.length > 0) {
+      const form = new FormData();
+      for (const [name, value] of Object.entries(fields)) form.set(name, value);
+      for (const image of images) {
+        const extension = EXTENSION_BY_MIME[image.mimeType] ?? "png";
+        form.append("image", new Blob([Buffer.from(image.data, "base64")], { type: image.mimeType }), `input.${extension}`);
+      }
+      body = form;
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(fields);
+    }
+    const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS);
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body,
+      signal: options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    });
+    const text = await response.text();
+    let payload: ImagePayload | undefined;
+    try {
+      payload = text ? (JSON.parse(text) as ImagePayload) : undefined;
+    } catch {
+      payload = undefined;
+    }
+    if (!response.ok) {
+      throw new Error(`${url}: ${response.status} ${payloadError(payload) ?? response.statusText}`);
+    }
+    const mimeType = MIME_BY_FORMAT[(payload?.output_format ?? "").toLowerCase()] ?? "image/png";
+    for (const item of payload?.data ?? []) {
+      if (item.b64_json) result.output.push({ type: "image", data: item.b64_json, mimeType });
+      else if (item.url) {
+        const inline = await inlineImage(item.url);
+        if (inline) result.output.push(inline);
+      }
+    }
+    if (!result.output.some((block) => block.type === "image")) {
+      throw new Error(`${url}: the response contained no images`);
+    }
+    const usage = imageUsage(payload?.usage, model);
+    if (usage) result.usage = usage;
+  } catch (error) {
+    result.stopReason = options?.signal?.aborted ? "aborted" : "error";
+    result.errorMessage = error instanceof Error ? error.message : String(error);
+  }
+  return result;
 }
 
 /** Expand the subset of models.json value syntax discovery needs. */
@@ -325,15 +506,12 @@ async function getJson(url: string, config: RouterConfig, signal?: AbortSignal):
 }
 
 /** Merge the plain catalog with the rich one; throws when the proxy returns nothing usable. */
-async function discover(config: RouterConfig, signal?: AbortSignal) {
+async function discover(config: RouterConfig, signal?: AbortSignal): Promise<ProviderModelConfig[]> {
   const plain = (await getJson(`${config.baseUrl}/models`, config, signal)) as { data?: Array<{ id?: unknown }> };
   const ids = (plain.data ?? [])
     .map((entry) => entry?.id)
-    .filter(
-      (id): id is string =>
-        typeof id === "string" && id.length > 0 && !NON_CHAT_ID.test(id),
-    );
-  if (ids.length === 0) throw new Error(`${config.baseUrl}/models returned no chat models`);
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (ids.length === 0) throw new Error(`${config.baseUrl}/models returned no models`);
 
   // The rich catalog is a bonus: without it we still register the plain ids.
   const rich = new Map<string, RichModel>();
@@ -348,14 +526,24 @@ async function discover(config: RouterConfig, signal?: AbortSignal) {
     // Keep going with family defaults.
   }
 
-  const models = [...new Set(ids)].map((id) => ({ model: modelFor(id, config, rich.get(matchKey(id))), rank: rankOf({ id }, rich.get(matchKey(id))) }));
-  return models.sort((a, b) => compareModels(a.rank, b.rank)).map((entry) => entry.model);
+  const unique = [...new Set(ids)];
+  // The picker keeps chat models only; image models ride along for codemode.
+  const chat = unique
+    .filter((id) => !IMAGE_ID.test(id))
+    .map((id) => ({ model: modelFor(id, config, rich.get(matchKey(id))), rank: rankOf({ id }, rich.get(matchKey(id))) }))
+    .sort((a, b) => compareModels(a.rank, b.rank))
+    .map((entry) => entry.model);
+  const images = unique
+    .filter((id) => IMAGE_ID.test(id))
+    .map((id) => imageModelFor(id, config, rich.get(matchKey(id))))
+    .sort((a, b) => compareVersionsDesc(versionOf(a.id), versionOf(b.id)) || a.id.localeCompare(b.id));
+  return [...chat, ...images];
 }
 
 type DiscoveredModel = Awaited<ReturnType<typeof discover>>[number];
 
 /** Bumped when routing or metadata logic changes, so stale caches are ignored. */
-const CACHE_VERSION = 7;
+const CACHE_VERSION = 11;
 
 function readCache(baseUrl: string): DiscoveredModel[] {
   try {
@@ -400,6 +588,8 @@ export default async function (pi: ExtensionAPI) {
     baseUrl: config.baseUrl,
     api: API,
     models,
+    // Image models use their own endpoint pair instead of a chat protocol.
+    images: { [IMAGE_API]: { generateImages } },
     async refreshModels(context) {
       // On failure keep the models already registered instead of dropping them.
       try {
